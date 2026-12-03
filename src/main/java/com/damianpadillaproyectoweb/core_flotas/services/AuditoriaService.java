@@ -39,9 +39,14 @@ public class AuditoriaService {
                 ? vehiculoRepository.findByInstitucionId(institucionId)
                 : vehiculoRepository.findAll();
 
-        return vehiculos.stream()
-                .map(v -> evaluarVehiculo(v, fechaInicio, fechaFin))
-                .toList();
+        List<AuditoriaVehiculoDTO> resultado = new ArrayList<>();
+
+        // FOR-EACH NIVEL 1: Recorre la tabla VEHICULOS
+        vehiculos.forEach(vehiculo -> {
+            resultado.add(evaluarVehiculo(vehiculo, fechaInicio, fechaFin));
+        });
+
+        return resultado;
     }
 
     public ResumenFlotaDTO obtenerResumenFlota(
@@ -93,53 +98,91 @@ public class AuditoriaService {
         Map<Integer, Integer> historialFallasPorRepuesto = new HashMap<>();
         List<DetalleAuditoriaItemDTO> desglose = new ArrayList<>();
 
-        double ahorroSeguros = 0.0;
-        double gastoTotalAcumulado = 0.0;
+        final double[] ahorroPotencialSeguros = {0.0};
+        final double[] gastoTotalAcumulado = {0.0};
+        final int[] alertasSobrecosto = {0};
 
-        for (Reparacion rep : reparaciones) {
-            if (rep.getEstado() == EstadoReparacion.CANCELADO) {
-                continue;
+        // FOR-EACH NIVEL 2 (ANIDADO): Recorre la tabla REPARACIONES de cada vehículo
+        reparaciones.forEach(rep -> {
+            if (rep.getEstado() != EstadoReparacion.CANCELADO && rep.getDetalles() != null) {
+
+                // FOR-EACH NIVEL 3 (ANIDADO): Recorre DETALLE_REPARACION y compara contra REPUESTOS
+                rep.getDetalles().forEach(det -> {
+                    double precioCobrado = det.getPrecioUnitario();
+                    double precioCatalogo = (det.getRepuesto().getPrecioBase() != null)
+                            ? det.getRepuesto().getPrecioBase()
+                            : precioCobrado;
+
+                    // COMPARACIÓN ENTRE TABLAS 1: Precio cobrado en Detalle vs. Precio base en Repuesto
+                    if (precioCobrado > precioCatalogo) {
+                        alertasSobrecosto[0]++;
+                    }
+
+                    double costoBase = redondear(det.getCantidad() * precioCobrado);
+                    boolean cubierto = Boolean.TRUE.equals(det.getCubiertoPorSeguro());
+
+                    double coberturaMonto = cubierto ? costoBase : 0.0;
+                    int porcentajeCobertura = cubierto ? 100 : 0;
+                    double gastoNetoItem = cubierto ? 0.0 : costoBase;
+
+                    Integer repuestoId = det.getRepuesto().getId();
+                    int fallasPrevias = historialFallasPorRepuesto.getOrDefault(repuestoId, 0);
+                    double penalizacion = fallasPrevias * PENALIZACION_REINCIDENCIA;
+                    historialFallasPorRepuesto.put(repuestoId, fallasPrevias + 1);
+
+                    double gastoRealItem = redondear(gastoNetoItem + penalizacion);
+
+                    ahorroPotencialSeguros[0] += coberturaMonto;
+                    gastoTotalAcumulado[0] += gastoRealItem;
+
+                    desglose.add(new DetalleAuditoriaItemDTO(
+                            rep.getFechaIngreso(),
+                            det.getRepuesto().getNombre(),
+                            det.getCantidad(),
+                            costoBase,
+                            coberturaMonto,
+                            porcentajeCobertura,
+                            penalizacion,
+                            gastoRealItem
+                    ));
+                });
             }
+        });
 
-            for (DetalleReparacion det : rep.getDetalles()) {
-                double costoBase = redondear(det.getCantidad() * det.getPrecioUnitario());
-                boolean cubierto = Boolean.TRUE.equals(det.getCubiertoPorSeguro());
+        // COMPARACIÓN ENTRE TABLAS 2: Cobertura acumulada vs. Tope de la tabla POLIZA
+        Poliza poliza = vehiculo.getPoliza();
+        double topePoliza = (poliza != null && poliza.getMontoCobertura() != null)
+                ? poliza.getMontoCobertura()
+                : 0.0;
 
-                double coberturaMonto = cubierto ? costoBase : 0.0;
-                int porcentajeCobertura = cubierto ? 100 : 0;
-                double gastoNetoItem = cubierto ? 0.0 : costoBase;
+        double ahorroRealSeguros = (topePoliza > 0)
+                ? Math.min(ahorroPotencialSeguros[0], topePoliza)
+                : ahorroPotencialSeguros[0];
+        double excedenteSinCobertura = Math.max(0.0, ahorroPotencialSeguros[0] - ahorroRealSeguros);
+        double gastoFinalInstitucion = redondear(gastoTotalAcumulado[0] + excedenteSinCobertura);
 
-                Integer repuestoId = det.getRepuesto().getId();
-                int fallasPrevias = historialFallasPorRepuesto.getOrDefault(repuestoId, 0);
-                double penalizacion = fallasPrevias * PENALIZACION_REINCIDENCIA;
-                historialFallasPorRepuesto.put(repuestoId, fallasPrevias + 1);
-
-                double gastoRealItem = redondear(gastoNetoItem + penalizacion);
-
-                ahorroSeguros += coberturaMonto;
-                gastoTotalAcumulado += gastoRealItem;
-
-                desglose.add(new DetalleAuditoriaItemDTO(
-                        rep.getFechaIngreso(),
-                        det.getRepuesto().getNombre(),
-                        det.getCantidad(),
-                        costoBase,
-                        coberturaMonto,
-                        porcentajeCobertura,
-                        penalizacion,
-                        gastoRealItem
-                ));
-            }
-        }
-
+        // COMPARACIÓN ENTRE TABLAS 3: Gasto acumulado vs. Campo nuevo PRESUPUESTO_ANUAL y UMBRAL en VEHICULO
         double umbral = (vehiculo.getUmbralDepreciacion() != null) ? vehiculo.getUmbralDepreciacion() : 0.0;
+        double presupuesto = (vehiculo.getPresupuestoAnual() != null && vehiculo.getPresupuestoAnual() > 0)
+                ? vehiculo.getPresupuestoAnual()
+                : redondear(umbral * 0.50);
+
+        double balancePresupuesto = redondear(presupuesto - gastoFinalInstitucion);
         double porcentajeRiesgo = (umbral > 0)
-                ? redondear((gastoTotalAcumulado / umbral) * 100.0)
+                ? redondear((gastoFinalInstitucion / umbral) * 100.0)
                 : 0.0;
 
         String estadoSugerido = clasificarRentabilidad(porcentajeRiesgo);
 
-        Poliza poliza = vehiculo.getPoliza();
+        String hallazgoComparativo = "Dentro de presupuesto y póliza";
+        if (excedenteSinCobertura > 0) {
+            hallazgoComparativo = "Excede cobertura póliza (+$" + redondear(excedenteSinCobertura) + ")";
+        } else if (balancePresupuesto < 0) {
+            hallazgoComparativo = "Déficit presupuesto (-$" + redondear(Math.abs(balancePresupuesto)) + ")";
+        } else if (alertasSobrecosto[0] > 0) {
+            hallazgoComparativo = alertasSobrecosto[0] + " ítem(s) sobre precio catálogo";
+        }
+
         String nombreInstitucion = (vehiculo.getInstitucion() != null)
                 ? vehiculo.getInstitucion().getRazonSocial()
                 : "Sin asignar";
@@ -155,8 +198,11 @@ public class AuditoriaService {
                 (poliza != null) ? poliza.getNumeroPoliza() : "N/A",
                 nombreAseguradora,
                 redondear(umbral),
-                redondear(ahorroSeguros),
-                redondear(gastoTotalAcumulado),
+                presupuesto,
+                balancePresupuesto,
+                hallazgoComparativo,
+                redondear(ahorroRealSeguros),
+                gastoFinalInstitucion,
                 porcentajeRiesgo,
                 estadoSugerido,
                 reparaciones.size(),

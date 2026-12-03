@@ -39,4 +39,15 @@ public class Vehiculo {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
     private EstadoVehiculo estado = EstadoVehiculo.OPERATIVO;
+
+    @Column(name = "presupuesto_anual")
+    private Double presupuestoAnual;
+
+    public Double getPresupuestoAnual() {
+        return presupuestoAnual;
+    }
+
+    public void setPresupuestoAnual(Double presupuestoAnual) {
+        this.presupuestoAnual = presupuestoAnual;
+    }
 }
