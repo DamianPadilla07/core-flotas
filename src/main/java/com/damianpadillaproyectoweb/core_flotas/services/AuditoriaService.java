@@ -8,6 +8,7 @@ import com.damianpadillaproyectoweb.core_flotas.repositories.InstitucionReposito
 import com.damianpadillaproyectoweb.core_flotas.repositories.ReparacionRepository;
 import com.damianpadillaproyectoweb.core_flotas.repositories.VehiculoRepository;
 import org.springframework.stereotype.Service;
+import com.damianpadillaproyectoweb.core_flotas.dto.DepreciacionMarcaDTO;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -222,5 +223,71 @@ public class AuditoriaService {
 
     private double redondear(double valor) {
         return Math.round(valor * 100.0) / 100.0;
+    }
+
+    public List<DepreciacionMarcaDTO> auditarDepreciacionPorMarca(Integer institucionId, LocalDate fechaInicio, LocalDate fechaFin) {
+        List<Vehiculo> todosVehiculos = vehiculoRepository.findAll();
+        List<Reparacion> todasReparaciones = reparacionRepository.findAll();
+
+        Map<String, Integer> conteoVehiculos = new HashMap<>();
+        Map<String, Integer> conteoReparaciones = new HashMap<>();
+        Map<String, Double> sumaUmbrales = new HashMap<>();
+        Map<String, Double> sumaDepreciacion = new HashMap<>();
+
+        // 1er forEach: Recorre vehículos y extrae la MARCA (primera palabra de modelo)
+        todosVehiculos.forEach(v -> {
+            if (institucionId != null && (v.getInstitucion() == null || !v.getInstitucion().getId().equals(institucionId))) {
+                return;
+            }
+            String modeloRaw = (v.getModelo() != null && !v.getModelo().trim().isEmpty())
+                    ? v.getModelo().trim() : "SIN_MARCA";
+            String marca = modeloRaw.split("\\s+")[0].toUpperCase();
+
+            conteoVehiculos.put(marca, conteoVehiculos.getOrDefault(marca, 0) + 1);
+            double umbral = (v.getUmbralDepreciacion() != null) ? v.getUmbralDepreciacion() : 0.0;
+            sumaUmbrales.put(marca, sumaUmbrales.getOrDefault(marca, 0.0) + umbral);
+
+            // 2do forEach: Filtra reparaciones del vehículo dentro del rango de fechas
+            todasReparaciones.forEach(rep -> {
+                if (rep.getVehiculo() == null || !rep.getVehiculo().getId().equals(v.getId())) {
+                    return;
+                }
+                if (rep.getEstado() != null && "CANCELADO".equalsIgnoreCase(rep.getEstado().name())) {
+                    return;
+                }
+                LocalDate fechaRep = rep.getFechaIngreso();
+                if (fechaRep != null) {
+                    if (fechaInicio != null && fechaRep.isBefore(fechaInicio)) return;
+                    if (fechaFin != null && fechaRep.isAfter(fechaFin)) return;
+                }
+
+                conteoReparaciones.put(marca, conteoReparaciones.getOrDefault(marca, 0) + 1);
+
+                // 3er forEach: Suma el desgaste/costo de cada repuesto de esa orden
+                if (rep.getDetalles() != null) {
+                    rep.getDetalles().forEach(det -> {
+                        double costoItem = det.getPrecioUnitario() * det.getCantidad();
+                        sumaDepreciacion.put(marca, sumaDepreciacion.getOrDefault(marca, 0.0) + costoItem);
+                    });
+                }
+            });
+        });
+
+        List<DepreciacionMarcaDTO> resultado = new ArrayList<>();
+        conteoVehiculos.keySet().forEach(marca -> {
+            int cantAutos = conteoVehiculos.getOrDefault(marca, 0);
+            int cantReps = conteoReparaciones.getOrDefault(marca, 0);
+            double umbralTotal = redondear(sumaUmbrales.getOrDefault(marca, 0.0));
+            double costoDep = redondear(sumaDepreciacion.getOrDefault(marca, 0.0));
+            double pctDep = (umbralTotal > 0) ? redondear((costoDep / umbralTotal) * 100.0) : 0.0;
+            String estado = clasificarRentabilidad(pctDep);
+
+            resultado.add(new DepreciacionMarcaDTO(
+                    marca, cantAutos, cantReps, umbralTotal, costoDep, pctDep, estado
+            ));
+        });
+
+        resultado.sort((a, b) -> Double.compare(b.getCostoDepreciacionAcumulado(), a.getCostoDepreciacionAcumulado()));
+        return resultado;
     }
 }
